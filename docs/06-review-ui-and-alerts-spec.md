@@ -1,72 +1,52 @@
-# 06 — Review UI, Exception Routing & Alerting Specification
+# 06 — Experience Layer: Apple-Minimalist Universal UI, Live Map & Alerts
 
-## 1. Experience Layer Strategy
+## 1. Design Philosophy: Calm, Apple-Inspired & Built for Non-Tech Users
 
-To eliminate SAP BTP Work Zone / HTML5 App Repo lock-in while preserving enterprise SAP compatibility:
-1. **Primary Open-Source UI**: Standalone **React 19 + TypeScript + Tailwind + `pdfjs-dist`** web app served via Nginx/Vite, authenticating via OIDC (Keycloak / Entra ID / BTP IAS).
-2. **Optional SAP Fiori / UI5 Compatibility**: All UI operations consume versioned REST endpoints (`/api/v1/*`) documented in [core-api.yaml](openapi/core-api.yaml), with an optional thin CAP/OData V4 proxy for teams mounting the app inside SAP Fiori Launchpad.
+Warehouse gate clerks, truck drivers, and plant supervisors shouldn't have to decipher ERP codes or dense tables. The Experience Layer follows **four UX rules**:
 
----
-
-## 2. Core Screens & UX Requirements
-
-### 2.1 Screen 1 — Work Queue (`/queue`)
-- **Filters**: `plant`, `doc_type`, `status` (`IN_REVIEW`, `EXCEPTION`, `VALIDATION_PENDING`, `POSTED_FOLLOWUP_PENDING`, `FAILED`), `reason_code`, `severity`, `assignee`, `age` (highlight SLA breaches > 30 min).
-- **Columns**: Run ID, Arrival Bundle (`group_id`), Channel icon (Email/WhatsApp/Scan/Portal), Doc Type badge, Supplier Name, PO / Challan No, Reason Code, SLA Countdown, Assignee.
-- **Bulk Actions**: Assign to me, Reassign team, Replay failed DLQ runs.
-
-### 2.2 Screen 2 — Split-Pane Review & Correct (`/runs/:runId/review`)
-Designed for **< 2 minute** operator resolution:
-- **Left Pane — Interactive Document Viewer (`pdfjs-dist` + SVG Overlay)**:
-  - Page thumbnails for multi-page bundles.
-  - Zoom (`50%`–`300%`), Rotate (`90°` increments), Pan.
-  - **Confidence-Colored Bounding Boxes**:
-    - Green (`>= threshold`), Amber (`non-critical < 0.75`), Red (`critical < threshold`).
-  - Clicking any form field on the right **scrolls & zooms** to its bounding box on the left.
-- **Right Pane — Editable Extraction Form & PO Value Help**:
-  - Header fields + editable Line Items table.
-  - Low-confidence fields pinned to top / outlined in red with confidence badge (e.g., `0.62`).
-  - **PO / Material Value Help Modal**: Search live/cached SAP PO items (`GET /api/v1/sap/purchase-orders/{poNumber}` or `pg_trgm` material search) and bind extracted lines to `POItem` numbers with one click.
-  - **Keyboard Shortcuts**: `Tab` cycles low-confidence fields; `Ctrl+Enter` submits & revalidates.
-
-### 2.3 Screen 3 — Exception Resolution (`/runs/:runId/exceptions`)
-- Displays failed validation rules side-by-side with **SAP Comparison Data** (e.g., Extracted Qty `120 EA` vs. PO Open Qty `100 EA`, Over-Delivery Tolerance `5%`; or Extracted Vehicle `MH12AB1234` vs. GSP EWB Vehicle `MH12AB9999`).
-- **Role-Gated Actions**:
-  - **Correct & Revalidate** *(Reviewer / Supervisor)* -> updates `corrected_payload_json`, signals Temporal to jump back to Step 5 (`VALIDATING`).
-  - **Approve / Override with Reason** *(Supervisor role only)* -> requires structured `override_reason` dropdown + free-text justification; signals Temporal to proceed to Step 7 (`VALIDATED`).
-  - **Reject Document** *(Reviewer / Supervisor)* -> sets `REJECTED`, notifies sender if configured.
-  - **Reassign** -> transfers to another plant team or user.
-
-### 2.4 Screen 4 — Audit Timeline (`/runs/:runId/audit`)
-- Chronological timeline of `audit_events` showing actor, timestamp, input SHA-256, rule diffs, hash-chain verification badge (`Chain Verified ✓`), and clickable links to SAP Material Document / Inbound Delivery and MinIO original PDF.
+1. **Progressive Disclosure**: Every shipment starts as a clean **AI Summary Card** (*"Bharat Steel · 500 Rods · All Verified · 12 mins away"*). Raw fields, bounding boxes, and SAP/CRM references live one tap deeper—never cluttering the main view.
+2. **Apple-Inspired Minimalist Aesthetic**:
+   - Crisp off-white / warm-slate canvas (`#F5F5F7` light, `#0B0C10` optional dark), elevated frosted-glass cards (`backdrop-blur`), generous breathing room, `1px` hairline borders, and clean system/Inter typography (`tabular-nums` for quantities & prices).
+   - Color is reserved strictly for meaning: Emerald (`Verified`), Amber (`Needs Check`), Coral Red (`Blocked / Exception`), Indigo (`Live Transit`).
+3. **Plain Language Over Jargon**: Show `"50 units more than ordered"` instead of `"QTY_OUT_OF_TOLERANCE"`, and `"Truck arriving in 12 min"` instead of raw lat/lng coordinates.
+4. **Universal Device Responsiveness (PWA)**: One React + Tailwind codebase adapts gracefully from **Mobile Gate Camera (< 640px)** -> **Tablet Dock View (640–1024px)** -> **Desktop Command Center (> 1024px)**.
 
 ---
 
-## 3. Step 6: Routing, SLA & Alerting
+## 2. Responsive Breakpoints & Device Workflows
 
-### 3.1 Plant & Team Routing Rules
-- Exceptions map `(plant, reason_code)` -> `assigned_team`:
-  - `PO_NOT_FOUND`, `QTY_OUT_OF_TOLERANCE` -> `plant_{plant}_receiving_leads`
-  - `EWB_EXPIRED`, `GSTIN_MISMATCH`, `VEHICLE_MISMATCH` -> `plant_{plant}_gate_compliance`
-  - `LOW_CONFIDENCE` -> `plant_{plant}_doc_reviewers`
+### 2.1 Mobile Phone (`< 640px` — Gate Clerk / Driver / On-the-Go Supervisor)
+- **Bottom Tab Bar (4 icons)**: `Now` (Live Arrivals & Notifications) | `Scan` (One-tap Camera Upload) | `Map` (Live Trucks) | `Queue` (Items needing attention).
+- **Camera-First Gate Capture**: Tapping `Scan` opens the native camera (`capture="environment"`), auto-crops/uploads to `/intake/upload`, and shows live extraction progress.
+- **Swipe / 1-Tap Triage Cards**: Supervisors receive an instant alert -> open a clean bottom-sheet card showing the AI summary, photo thumbnail, and two large thumb-friendly buttons: **Approve & Post** or **Flag / Reject**.
 
-### 3.2 SLA Escalation (Temporal Durable Timer)
-- Every `EXCEPTION` starts a Temporal timer for `config_rules['sla.exception_minutes']` (default `30` minutes).
-- If unresolved when timer fires:
-  1. Update `exceptions.status = 'ESCALATED'`, `escalated_at = NOW()`.
-  2. Emit escalation alert to plant supervisor channel.
+### 2.2 Tablet (`640px – 1024px` — Warehouse Dock Supervisor)
+- **2-Column Adaptive Grid**: Live shipment cards & compact MapLibre map side-by-side, with slide-over drawer for reviewing low-confidence fields without leaving the dock view.
 
-### 3.3 Alert Channel Payloads
+### 2.3 Desktop (`> 1024px` — Operations Command Center)
+- **Home / Command Center (`/`)**:
+  - Top KPI Pills (Auto-Post %, Avg Dwell Time, Active Trucks, Open Exceptions).
+  - **Live Fleet Map (`MapLibre GL JS`)** showing active trucks in transit, color-coded routes, OSRM ETAs, and plant geofences.
+  - **Live Activity Feed** powered by WebSockets showing instant arrivals and AI briefs.
+- **Split-Pane Review & Correct (`/runs/:runId/review`)**:
+  - Left: Interactive `pdfjs-dist` + SVG bounding-box viewer (click any field -> auto-zoom & highlight).
+  - Right: Clean editable form with low-confidence fields pinned at the top and one-click **PO / Material Value Help**.
+- **Exception Resolution & Audit Timeline (`/runs/:runId/audit`)**:
+  - Side-by-side comparison (*Document vs. Purchase Order vs. E-Way Bill*), Supervisor Override (with required reason), and SHA-256 verified timeline.
 
-#### Microsoft Teams Adaptive Card (Webhook / Graph)
-- Header: `[ALERT | HIGH] Exception on Plant 1000 — EWB_EXPIRED`
-- Facts: `Run ID`, `Supplier`, `PO Number`, `Challan No`, `Vehicle No`, `SLA Due`.
-- Action Button: `Open in Review UI` -> deep link `https://dockflow.example.com/runs/{run_id}/review`.
+---
 
-#### WhatsApp Business Template Message (Meta Cloud API)
-- Uses pre-approved utility template `dockflow_exception_alert_v1` with variables:
-  - `{{1}}`: Plant code (`1000`)
-  - `{{2}}`: Reason code (`QTY_OUT_OF_TOLERANCE`)
-  - `{{3}}`: PO / Challan reference (`PO 4500019283 / DC-8821`)
-  - `{{4}}`: Deep-link URL suffix (`runs/{run_id}/review`)
-- **Compliance**: Only sends business-initiated templates to opted-in internal staff or opted-in transporter numbers; respects 24-hour session windows.
+## 3. Real-Time Notifications & Alert Channels
+
+### 3.1 In-App Instant Notifications (WebSocket + SSE Fallback)
+- Connected clients subscribe to `/ws/events?plant=1000`.
+- **Triggers**:
+  1. `bill.received` -> Subtle top pill toast: *"New Delivery Challan arrived from Bharat Steel (WhatsApp)"*.
+  2. `bill.ai_brief_ready` -> Card smoothly updates with AI summary & risk badge.
+  3. `telemetry.truck_arriving` -> Notification when truck crosses `500m` plant geofence.
+  4. `exception.raised` -> Attention badge increments + audio/haptic chime (optional).
+
+### 3.2 External Alerts & SLA Escalation
+- Every `EXCEPTION` sets a `30`-minute SLA timer (scheduled via Dramatiq delayed task).
+- **Teams Adaptive Card**: Clean summary card with `Open in Command Center` deep link.
+- **WhatsApp Business Cloud Template (`dockflow_exception_alert_v1`)**: Pre-approved utility template sent to assigned plant leads with mobile-friendly deep link.

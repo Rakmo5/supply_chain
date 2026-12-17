@@ -1,10 +1,11 @@
 openapi: 3.1.0
 info:
-  title: DockFlow OSS — Logistics Document Automation API
-  version: 0.1.0
+  title: DockFlow OSS — Supply Chain CRM, Document AI & Live Fleet API
+  version: 0.2.0
   description: |
-    Open-source API contract for document intake, extraction review, validation,
-    exception resolution, audit verification, and SAP/ERP lookup.
+    Solidified OpenAPI contract covering Document Intake, Shared doclens-ocr,
+    Standalone Supply Chain CRM (Vendors, POs, GRs), Live Fleet Telemetry & Map,
+    AI Ops Briefs, Real-Time Notifications, Audit Verification, and Optional SAP Sync.
   license:
     name: Apache-2.0
     url: https://www.apache.org/licenses/LICENSE-2.0
@@ -18,15 +19,16 @@ tags:
   - name: Runs
   - name: Review
   - name: Exceptions
-  - name: SAP
+  - name: CRM
+  - name: Fleet
+  - name: Notifications
   - name: Audit
-  - name: Config
 
 paths:
   /intake/upload:
     post:
       tags: [Intake]
-      summary: Upload one or more logistics documents (PDF, JPG, PNG)
+      summary: Upload logistics document(s) from Web Portal, Mobile Camera PWA, or Scanner
       requestBody:
         required: true
         content:
@@ -51,7 +53,7 @@ paths:
                   example: "4500019283"
       responses:
         "202":
-          description: Accepted for asynchronous processing
+          description: Accepted; emits instant WebSocket bill.received notification
           content:
             application/json:
               schema:
@@ -80,7 +82,7 @@ paths:
   /runs:
     get:
       tags: [Runs]
-      summary: List document processing runs (Work Queue)
+      summary: List runs with AI brief headlines for Work Queue & Mobile Command Center
       parameters:
         - name: status
           in: query
@@ -122,7 +124,7 @@ paths:
   /runs/{runId}:
     get:
       tags: [Runs]
-      summary: Get full run details (document URL, extraction, bboxes, validations, exceptions)
+      summary: Get full run details (document URL, bboxes, AI brief, validations, exceptions, shipment)
       parameters:
         - $ref: "#/components/parameters/RunId"
       responses:
@@ -156,12 +158,12 @@ paths:
                   type: string
       responses:
         "200":
-          description: Correction saved and Temporal workflow signaled
+          description: Correction saved and validation worker enqueued
 
   /runs/{runId}/exceptions/override:
     post:
       tags: [Exceptions]
-      summary: Supervisor override of failed validation rules (proceeds to SAP posting)
+      summary: Supervisor override of failed validation rules (posts GR to CRM + optional SAP outbox)
       parameters:
         - $ref: "#/components/parameters/RunId"
       requestBody:
@@ -174,12 +176,11 @@ paths:
               properties:
                 override_reason:
                   type: string
-                  example: "Supplier confirmed vehicle replacement at gate; approved by plant head"
       responses:
         "200":
-          description: Override recorded and SAP posting triggered
+          description: Override recorded and GR posting triggered
         "403":
-          description: Requires dockflow.supervisor role
+          description: Requires supervisor role
 
   /runs/{runId}/exceptions/reject:
     post:
@@ -201,19 +202,34 @@ paths:
         "200":
           description: Run rejected
 
-  /runs/{runId}/replay:
-    post:
-      tags: [Runs]
-      summary: Replay a FAILED (DLQ) or POSTED_FOLLOWUP_PENDING run
-      parameters:
-        - $ref: "#/components/parameters/RunId"
-      responses:
-        "202":
-          description: Replay scheduled
-
-  /sap/purchase-orders/{poNumber}:
+  /crm/purchase-orders:
     get:
-      tags: [SAP]
+      tags: [CRM]
+      summary: List or search open Purchase Orders in Supply Chain CRM (or synced SAP/Odoo)
+      parameters:
+        - name: q
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: List of Purchase Orders
+    post:
+      tags: [CRM]
+      summary: Create a Purchase Order in Standalone Supply Chain CRM
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "201":
+          description: Purchase Order created
+
+  /crm/purchase-orders/{poNumber}:
+    get:
+      tags: [CRM]
       summary: Fetch PO header and open items for Review UI value help
       parameters:
         - name: poNumber
@@ -225,6 +241,63 @@ paths:
         "200":
           description: Purchase order details
 
+  /crm/goods-receipts:
+    get:
+      tags: [CRM]
+      summary: List posted Goods Receipts and optional ERP sync status
+      responses:
+        "200":
+          description: List of Goods Receipts
+
+  /fleet/shipments:
+    get:
+      tags: [Fleet]
+      summary: Get active shipments with live coordinates, OSRM route GeoJSON, ETA & AI brief
+      parameters:
+        - name: plant
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Active fleet shipments for Live Map UI
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ShipmentMapState"
+
+  /fleet/telemetry/gps:
+    post:
+      tags: [Fleet]
+      summary: Ingest live vehicle GPS ping (from GPS hardware webhook, driver PWA, or simulator)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TelemetryPing"
+      responses:
+        "202":
+          description: Ping accepted; updates shipment position, OSRM ETA, and geofence state
+
+  /notifications:
+    get:
+      tags: [Notifications]
+      summary: List recent notifications for the logged-in plant
+      responses:
+        "200":
+          description: Notification feed
+
+  /events/stream:
+    get:
+      tags: [Notifications]
+      summary: Server-Sent Events (SSE) fallback for real-time bill arrival & map updates (primary is /ws/events)
+      responses:
+        "200":
+          description: text/event-stream
+
   /audit/{runId}/verify:
     get:
       tags: [Audit]
@@ -234,26 +307,6 @@ paths:
       responses:
         "200":
           description: Verification result
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  run_id:
-                    type: string
-                    format: uuid
-                  valid:
-                    type: boolean
-                  event_count:
-                    type: integer
-
-  /feedback/export:
-    post:
-      tags: [Review]
-      summary: Export human-corrected extractions as Golden Eval / fine-tuning JSONL
-      responses:
-        "200":
-          description: Export batch metadata
 
 components:
   parameters:
@@ -327,6 +380,13 @@ components:
           $ref: "#/components/schemas/RunStatus"
         doc_type:
           $ref: "#/components/schemas/DocType"
+        ai_headline:
+          type: string
+          nullable: true
+        risk_level:
+          type: string
+          enum: [LOW, MEDIUM, HIGH]
+          nullable: true
         sap_reference:
           type: string
           nullable: true
@@ -345,6 +405,9 @@ components:
             extraction:
               type: object
               additionalProperties: true
+            ai_brief:
+              type: object
+              additionalProperties: true
             validations:
               type: array
               items:
@@ -353,3 +416,49 @@ components:
               type: array
               items:
                 type: object
+            shipment:
+              $ref: "#/components/schemas/ShipmentMapState"
+
+    TelemetryPing:
+      type: object
+      required: [vehicle_number, lat, lng, source]
+      properties:
+        vehicle_number:
+          type: string
+          example: "MH12AB1234"
+        lat:
+          type: number
+          format: double
+        lng:
+          type: number
+          format: double
+        speed_kmph:
+          type: number
+        heading_deg:
+          type: number
+        source:
+          type: string
+          enum: [SIMULATOR, GPS_WEBHOOK, DRIVER_PWA, FASTAG]
+
+    ShipmentMapState:
+      type: object
+      properties:
+        shipment_id:
+          type: string
+          format: uuid
+        vehicle_number:
+          type: string
+        status:
+          type: string
+          enum: [DISPATCHED, IN_TRANSIT, ARRIVING_AT_GATE, AT_DOCK, RECEIVED, DELAYED]
+        current_lat:
+          type: number
+        current_lng:
+          type: number
+        eta_minutes:
+          type: integer
+        distance_km:
+          type: number
+        route_geojson:
+          type: object
+          additionalProperties: true

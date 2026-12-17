@@ -1,174 +1,67 @@
-# 04 — Document Intake & AI Extraction Pipeline
+# 04 — Document Intake & Shared AI Extraction Pipeline
 
-## 1. Step 1: Multi-Channel Intake & Preprocessing
+## 1. Step 1: Multi-Channel Intake & Instant Event Trigger
 
-### 1.1 Supported Intake Channels
-| Channel | Adapter | Metadata Captured |
+### 1.1 Intake Channels
+| Channel | Adapter | Highlights |
 | :--- | :--- | :--- |
-| **Email** | IMAP IDLE / Microsoft Graph delta poller on `grn@company.com` | `message_id`, `from_email`, `subject`, `body_excerpt`, `received_at` |
-| **WhatsApp** | Meta WhatsApp Cloud API Webhook (`/v1/intake/whatsapp`) | `sender_phone`, `wa_message_id`, `media_id`, mapped `transporter_id` / `warehouse_user` |
-| **Upload Portal** | Authenticated `POST /v1/intake/upload` (multipart/form-data) | `uploaded_by`, `plant`, `dry_run` flag, optional `po_hint` |
-| **Warehouse Scanner** | Watchdog daemon on SMB/SFTP drop folder -> `POST /v1/intake/upload` | `scanner_id`, `dock_gate`, `plant` |
+| **Mobile Camera PWA** | Direct camera capture -> `POST /api/v1/intake/upload` | Built into responsive UI for gate clerks & drivers; auto-compresses & uploads |
+| **Web Upload Portal** | Drag-and-drop -> `POST /api/v1/intake/upload` | Supports multi-file PDF/image bundles + `dry_run` flag |
+| **WhatsApp Cloud API** | Webhook (`/api/v1/intake/whatsapp/webhook`) | Downloads media via `media_id`, maps sender phone to known transporter |
+| **Email** | IMAP / MS Graph poller (`grn@company.com`) | Splits attachments as documents, stores sender & email subject metadata |
+| **Warehouse Scanner** | Watchdog daemon on shared folder | Posts scans automatically tagged with `scanner_id` & `plant` |
 
-### 1.2 Deduplication & Immutable Storage
-1. Stream incoming bytes and compute **SHA-256** digest.
-2. Query `documents.sha256`.
-   - If an exact match exists and its run is not `REJECTED`/`FAILED`, create a lightweight `runs` record with `status = 'DUPLICATE_LINKED'`, `parent_run_id = <existing_run_id>`, and emit an audit event. Do **not** re-extract or re-post.
-3. Upload original binary to MinIO/S3 at `s3://dockflow-originals/{yyyy}/{mm}/{dd}/{run_group_id}/{sha256}.{ext}` with **Object Lock (COMPLIANCE/GOVERNANCE)** enabled.
-
-### 1.3 Image Preprocessing & Format Normalization (OpenCV + `pypdfium2`)
-Warehouse scans and WhatsApp photos frequently arrive skewed, shadowed, or rotated. Before OCR:
-1. **PDF Rasterization**: Render PDF pages at `300 DPI` via `pypdfium2` (also extract native PDF text layer if present—skip heavy OCR if digital text density is high).
-2. **Orientation & Deskew**: Detect 0°/90°/180°/270° rotation via PaddleOCR angle classifier (`use_angle_cls=True`) and deskew fine tilt (`±15°`) using Hough/minAreaRect.
-3. **Thermal & Dot-Matrix Enhancement** (crucial for Lorry Receipts): CLAHE contrast normalization + gentle bilateral denoise (preserving thin dot-matrix strokes; avoid aggressive binary thresholding before neural OCR).
+### 1.2 Deduplication, WORM Storage & Real-Time UI Push
+1. Stream bytes and compute **SHA-256** digest. If duplicate exists (non-rejected/failed), link via `parent_run_id` with `status = 'DUPLICATE_LINKED'`.
+2. Persist immutable original to MinIO/S3 (`Object Lock` enabled).
+3. Insert `runs` + `notifications` row and publish `bill.received` on **Redis Pub/Sub** so connected mobile/desktop UIs display a notification **immediately** while OCR runs in the background.
+4. Enqueue Dramatiq job `process_inbound_document(run_id)` on Redis Streams.
 
 ---
 
-## 2. Step 2: Page-Level Classification & Bundle Splitting
+## 2. Step 2 & 3: Powered by Shared `doclens-ocr` Core
 
-A single PDF or WhatsApp photo batch often bundles multiple logistics documents (e.g., Page 1: Delivery Challan, Page 2: E-Way Bill, Page 3: LR Copy).
+All image preprocessing, QR decoding, page-level bundle splitting, OCR, and structured schema mapping run inside **`doclens-ocr`** using `pack_name="logistics"` (see [08 — Shared `doclens-ocr` Spec](08-shared-doclens-ocr-and-ai-ops-spec.md)).
 
-### 2.1 Classification Cascade (Per Page)
-1. **Tier 0 — QR / Barcode Probe (`pyzbar` + `zxing-cpp`)**:
-   - Decodes E-Way Bill / GST e-Invoice QR payloads directly -> classifies as `EWAY_BILL` (confidence `0.99`) when EWB schema keys match.
-2. **Tier 1 — Fast Heuristic Rules**:
-   - Regex patterns on native/OCR text:
-     - `E-Way Bill No` + 12-digit numeric -> `EWAY_BILL`
-     - `Lorry Receipt` / `LR No` / `Consignment Note` / `G.C. Note` -> `LORRY_RECEIPT`
-     - `Bill of Lading` / `B/L No` / `Vessel` / `Port of Loading` -> `BILL_OF_LADING`
-     - `Delivery Challan` / `Challan No` / `DC No` -> `DELIVERY_CHALLAN`
-3. **Tier 2 — Zero-Shot LLM/VLM Page Classifier**:
-   - Triggered only when Tier 0 & Tier 1 yield `UNKNOWN` or conflicting signals. Returns `(doc_type, confidence, rationale)`.
+### 2.1 Preprocessing & Bundle Splitting
+1. **PDF Rasterization**: `pypdf` extracts native text if digital; `pypdfium2` renders `300 DPI` page images for visual OCR & UI viewer.
+2. **OpenCV Cleanup**: Orientation correction (`0°/90°/180°/270°`), fine deskew (`±15°`), and CLAHE + bilateral denoise for faded thermal/dot-matrix Lorry Receipts.
+3. **Page-Level Classification & Split**:
+   - Tier 0: QR probe (`pyzbar`) -> detects E-Way Bill / e-Invoice QR immediately.
+   - Tier 1: Heuristic keyword/regex matcher (`E-Way Bill No`, `Delivery Challan`, `Lorry Receipt`, `Bill of Lading`).
+   - Tier 2: Zero-shot LLM page classifier when ambiguous.
+   - Consecutive pages of the same doc are grouped (`page_range`), and distinct docs in one PDF share `group_id` in `run_groups` + a linked `shipments` card.
 
-### 2.2 Bundle Grouping (`run_groups`)
-- Consecutive pages classified as the same document type without a new header document number are grouped into one logical `documents` row (`page_range = "1-2"`).
-- Distinct document types within the same upload share a `group_id` in `run_groups` so Step 5 can run **Cross-Document Bundle Validation**.
-
----
-
-## 3. Step 3: 3-Tier Open-Source Extraction Cascade
-
-Rather than paying per page for SAP Document AI, DockFlow uses a progressive open-source pipeline:
-
+### 2.2 3-Tier Hybrid Extraction Cascade (Decision 4A)
 ```text
 Page Image / PDF
-   ├──► Tier 0: QR Decoder + Digital PDF Text (0 ms GPU, 100% deterministic)
-   ├──► Tier 1: IBM Docling (Layout + TableFormer) + PaddleOCR (CPU-friendly, emits BBoxes)
-   └──► Tier 2: VLM / Structured LLM (Qwen2.5-VL / Ollama / OpenAI-compat + Pydantic)
-                  └── Called when Tier 1 table/field confidence < threshold or handwriting/unseen layout
+   ├──► Tier 0: QR / Barcode + Digital PDF Text (deterministic)
+   ├──► Tier 1: IBM Docling (Layout + TableFormer) + PaddleOCR (CPU, bounding boxes)
+   └──► Tier 2: Swappable VLM / LLM Fallback (Ollama local OR Gemini / Groq / OpenAI)
+                  └── Enforces strict Pydantic v2 JSON schemas below
 ```
-
-### 3.1 Canonical Pydantic Extraction Schemas
-
-#### A. Delivery Challan (`schema_version = "challan.v1"`)
-```python
-class ChallanLineItem(BaseModel):
-    line_no: int | None
-    material_code: str | None
-    description: str
-    hsn_code: str | None
-    quantity: Decimal
-    uom: str
-    batch_number: str | None
-
-class DeliveryChallanPayload(BaseModel):
-    challan_number: str
-    challan_date: date
-    supplier_name: str
-    supplier_gstin: str | None
-    po_number: str | None
-    delivery_number: str | None
-    vehicle_number: str | None
-    transporter_name: str | None
-    line_items: list[ChallanLineItem]
-```
-
-#### B. E-Way Bill (`schema_version = "ewb.v1"`)
-```python
-class EWayBillLineItem(BaseModel):
-    hsn_code: str
-    quantity: Decimal | None
-    taxable_value: Decimal | None
-
-class EWayBillPayload(BaseModel):
-    ewb_number: str  # 12 digits
-    generated_date: datetime | None
-    valid_until_date: datetime | None
-    from_gstin: str
-    to_gstin: str
-    document_number: str
-    vehicle_number: str | None
-    transporter_id: str | None
-    total_value: Decimal
-    line_items: list[EWayBillLineItem]
-```
-
-#### C. Lorry Receipt (`schema_version = "lr.v1"`)
-```python
-class LRLineItem(BaseModel):
-    package_count: int | None
-    weight_kg: Decimal | None
-    description: str
-
-class LorryReceiptPayload(BaseModel):
-    lr_number: str
-    lr_date: date | None
-    consignor: str
-    consignee: str
-    vehicle_number: str | None
-    transporter_name: str
-    origin: str | None
-    destination: str | None
-    freight_amount: Decimal | None
-    line_items: list[LRLineItem]
-```
-
-#### D. Bill of Lading (`schema_version = "bl.v1"`)
-```python
-class BLLineItem(BaseModel):
-    packages: int | None
-    gross_weight_kg: Decimal | None
-    description: str
-
-class BillOfLadingPayload(BaseModel):
-    bl_number: str
-    vessel_or_voyage: str | None
-    shipper: str
-    consignee: str
-    port_of_loading: str | None
-    port_of_discharge: str | None
-    container_numbers: list[str]
-    line_items: list[BLLineItem]
-```
-
-### 3.2 Bounding-Box Provenance
-Every extracted field emits normalized coordinates `[x1, y1, x2, y2]` (0..1 relative to page dimensions) and `page_number` inside `extractions.bounding_boxes_json`. This allows the Review UI to highlight and auto-pan directly to the source text on click—matching or exceeding SAP DOX UX.
 
 ---
 
-## 4. Deterministic Normalization Rules
+## 3. Canonical Logistics Schemas (`LogisticsPack`)
+
+- **Delivery Challan (`challan.v1`)**: `challan_number`, `challan_date`, `supplier_name`, `supplier_gstin`, `po_number`, `delivery_number`, `vehicle_number`, `transporter_name`, `line_items[]` (`material_code`, `description`, `hsn_code`, `quantity`, `uom`, `batch_number`).
+- **E-Way Bill (`ewb.v1`)**: `ewb_number` (12 digits), `generated_date`, `valid_until_date`, `from_gstin`, `to_gstin`, `document_number`, `vehicle_number`, `transporter_id`, `total_value`, `line_items[]` (`hsn_code`, `quantity`, `taxable_value`).
+- **Lorry Receipt (`lr.v1`)**: `lr_number`, `lr_date`, `consignor`, `consignee`, `vehicle_number`, `transporter_name`, `origin`, `destination`, `freight_amount`, `line_items[]` (`package_count`, `weight_kg`, `description`).
+- **Bill of Lading (`bl.v1`)**: `bl_number`, `vessel_or_voyage`, `shipper`, `consignee`, `port_of_loading`, `port_of_discharge`, `container_numbers[]`, `line_items[]` (`packages`, `gross_weight_kg`, `description`).
+
+---
+
+## 4. Normalization & Confidence Gating
 
 | Field | Normalization Rule | Example |
 | :--- | :--- | :--- |
-| **Dates** | Parse `DD/MM/YYYY`, `DD-MMM-YY`, `YYYY-MM-DD` -> ISO-8601 `YYYY-MM-DD` (India locale day-first) | `16/12/2026` -> `2026-12-16` |
-| **Vehicle Number** | Uppercase, strip spaces/hyphens/dots, fix common OCR confusions (`O`->`0` in digit slots, `I`->`1`) | `mh-12 ab 1234` -> `MH12AB1234` |
-| **GSTIN** | Uppercase, strip whitespace, length 15 check, Mod-36 checksum verification | `27aabcu9603r1zm` -> `27AABCU9603R1ZM` |
-| **EWB Number** | Strip non-digits, assert 12 digits | `3410 0892 1123` -> `341008921123` |
-| **UoM** | Map supplier aliases (`NOS`, `PCS`, `UNITS` -> `EA`; `KGS`, `KG` -> `KG`; `MTS` -> `TO`) | `NOS` -> `EA` |
-| **Quantities** | Strip thousand separators, convert to `Decimal` | `1,250.00` -> `1250.00` |
+| **Dates** | Day-first India locale -> ISO-8601 `YYYY-MM-DD` | `17/12/2026` -> `2026-12-17` |
+| **Vehicle Number** | Uppercase, strip spaces/hyphens, fix `O`/`0` and `I`/`1` slot errors | `mh-12 ab 1234` -> `MH12AB1234` |
+| **GSTIN** | Uppercase, 15 chars, Mod-36 checksum check | `27aabcu9603r1zm` -> `27AABCU9603R1ZM` |
+| **UoM** | Map aliases (`NOS`, `PCS`, `UNITS` -> `EA`; `KGS` -> `KG`; `MTS` -> `TO`) | `NOS` -> `EA` |
 
----
-
-## 5. Step 4: Confidence Scoring & Gating
-
-Each field receives a composite confidence score combining:
-- OCR character probability (`PaddleOCR` mean char score)
-- Cross-tier agreement (QR == OCR or Tier 1 == Tier 2 boosts confidence to `>= 0.96`; disagreement drops to `<= 0.55`)
-- Format/regex validity (e.g., valid Mod-36 GSTIN or valid Indian plate regex).
-
-**Gating Decision**:
-1. Load `confidence.critical_fields` and `confidence.non_critical_default` from `config_rules` for the run's `plant`.
-2. If **any critical field** (`po_number` or `delivery_number`, `quantity`, `material_code`, `vehicle_number`, `ewb_number`) is below threshold, OR any handwritten LR flag is detected:
-   - Transition run to `IN_REVIEW`.
-   - Create an `exceptions` row (`reason_code = 'LOW_CONFIDENCE'`).
-3. When a human corrects fields in the UI, save `corrected_payload_json`, `corrected_by`, `corrected_at`, and queue the sample for Golden Eval export.
+**Confidence Gate (Step 4)**:
+- Critical fields (`po_number`/`delivery_number`, `quantity`, `material_code`, `vehicle_number`, `ewb_number`) require `>= 0.90` (configurable per plant).
+- Non-critical fields warn below `0.75`.
+- Any critical field below threshold routes the run to `IN_REVIEW` and triggers the **AI Ops Synthesizer** to write a plain-English review prompt for the operator.
