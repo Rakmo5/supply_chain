@@ -1,4 +1,4 @@
-"""End-to-end DB-backed Document Processing Pipeline + Dramatiq Actor hooks."""
+"""End-to-end DB-backed Document Processing Pipeline with 3-Party Org Scoping."""
 
 from __future__ import annotations
 
@@ -31,6 +31,7 @@ from dockflow_contracts.protocols import EventBus, GSPProvider
 from doclens_ocr.client import DocLensClient
 from services.ai_ops.synthesizer import AIOpsSynthesizer
 from services.audit.hash_chain import append_audit_event
+from services.auth.policy import run_participant_org_ids
 from services.compliance.gsp_and_rules import ComplianceEngine, HttpGspProvider, MockGspProvider
 from services.crm_ledger.adapter import DbCrmLedgerConnector
 from services.db.models import (
@@ -39,15 +40,16 @@ from services.db.models import (
     DocumentRow,
     ExceptionRow,
     ExtractionRow,
-    GoodsReceiptRow,
     NotificationRow,
+    PlantRow,
+    PurchaseOrderRow,
     RunRow,
     ShipmentRow,
     ValidationRow,
 )
 from services.storage.blob_store import BlobStore
 
-try:  # Optional Dramatiq actor registration when Redis/Dramatiq is enabled
+try:
     import dramatiq  # type: ignore
 except Exception:  # pragma: no cover
     dramatiq = None  # type: ignore
@@ -100,7 +102,25 @@ def _find_low_confidence_fields(
     return low
 
 
-async def _link_shipment(session: AsyncSession, run: RunRow, vehicle_number: str | None, po_number: str | None) -> ShipmentMapState | None:
+async def _bind_run_orgs_and_shipment(
+    session: AsyncSession,
+    run: RunRow,
+    vehicle_number: str | None,
+    po_number: str | None,
+) -> ShipmentMapState | None:
+    """Link run to Buyer, Seller, and Transporter organizations via PO / Plant / Shipment."""
+    if po_number:
+        po_row = await session.get(PurchaseOrderRow, po_number)
+        if po_row is not None:
+            run.buyer_org_id = run.buyer_org_id or po_row.buyer_org_id
+            run.seller_org_id = run.seller_org_id or po_row.seller_org_id
+            run.plant = po_row.plant_code
+
+    if not run.buyer_org_id and run.plant:
+        plant = await session.get(PlantRow, run.plant)
+        if plant and plant.org_id:
+            run.buyer_org_id = plant.org_id
+
     if not vehicle_number and not po_number:
         return None
     q = select(ShipmentRow)
@@ -111,8 +131,13 @@ async def _link_shipment(session: AsyncSession, run: RunRow, vehicle_number: str
     sh = await session.scalar(q.limit(1))
     if sh is None:
         return None
+
+    run.buyer_org_id = run.buyer_org_id or sh.buyer_org_id
+    run.seller_org_id = run.seller_org_id or sh.seller_org_id
+    run.transporter_org_id = run.transporter_org_id or sh.transporter_org_id
     if run.group_id and not sh.group_id:
         sh.group_id = run.group_id
+
     return ShipmentMapState(
         shipment_id=UUID(sh.shipment_id),
         vehicle_number=sh.vehicle_number or "",
@@ -149,16 +174,19 @@ async def _emit_brief_and_notify(
     )
     session.add(brief_row)
 
+    target_orgs = list(dict.fromkeys(run_participant_org_ids(run)))
     if brief_dto.risk_level in ("MEDIUM", "HIGH"):
-        session.add(
-            NotificationRow(
-                plant_code=run.plant,
-                event_type="EXCEPTION_RAISED" if brief_dto.risk_level == "HIGH" else "REVIEW_NEEDED",
-                title=brief_dto.headline,
-                body=" · ".join(brief_dto.summary_bullets[:2]),
-                deep_link=f"/runs/{run.run_id}/review",
+        for org_id in target_orgs:
+            session.add(
+                NotificationRow(
+                    org_id=org_id,
+                    plant_code=run.plant,
+                    event_type="EXCEPTION_RAISED" if brief_dto.risk_level == "HIGH" else "REVIEW_NEEDED",
+                    title=brief_dto.headline,
+                    body=" · ".join(brief_dto.summary_bullets[:2]),
+                    deep_link=f"/runs/{run.run_id}/review",
+                )
             )
-        )
 
     await session.flush()
     if bus:
@@ -168,6 +196,7 @@ async def _emit_brief_and_notify(
                 correlation_id=UUID(run.group_id or run.run_id),
                 run_id=UUID(run.run_id),
                 plant_code=run.plant,
+                target_org_ids=target_orgs,
                 producer="ai-ops",
                 payload=AIBriefReadyEvent(
                     headline=brief_dto.headline,
@@ -187,7 +216,7 @@ async def process_run_pipeline(
     run_id: str,
     bus: EventBus | None = None,
 ) -> RunRow:
-    """Execute Extraction -> Confidence Gate -> Validation -> AI Brief -> GR Posting."""
+    """Execute Extraction -> Org Binding -> Confidence Gate -> Validation -> AI Brief -> GR Posting."""
     run = await session.get(RunRow, run_id)
     if run is None:
         raise ValueError(f"Run {run_id} not found")
@@ -208,6 +237,13 @@ async def process_run_pipeline(
     doc.classification_confidence = ext_res.classification_confidence
     run.status = "EXTRACTED"
     run.current_step = "CONFIDENCE_GATE"
+
+    shipment = await _bind_run_orgs_and_shipment(
+        session,
+        run,
+        ext_res.structured_data.get("vehicle_number"),
+        ext_res.structured_data.get("po_number") or (doc.metadata_json or {}).get("po_hint"),
+    )
 
     ext_row = ExtractionRow(
         document_id=doc.id,
@@ -232,6 +268,7 @@ async def process_run_pipeline(
     low_fields = _find_low_confidence_fields(
         ext_res.doc_type, ext_res.structured_data, ext_res.field_confidences, thresholds
     )
+    target_orgs = list(dict.fromkeys(run_participant_org_ids(run)))
 
     if bus:
         await bus.publish(
@@ -240,6 +277,7 @@ async def process_run_pipeline(
                 correlation_id=UUID(run.group_id or run.run_id),
                 run_id=UUID(run.run_id),
                 plant_code=run.plant,
+                target_org_ids=target_orgs,
                 producer="doclens-ocr",
                 payload=ExtractionCompletedEvent(
                     document_id=UUID(doc.id),
@@ -263,12 +301,6 @@ async def process_run_pipeline(
                 sla_due_at=datetime.now(timezone.utc) + timedelta(minutes=30),
                 resolution=f"Low confidence fields: {', '.join(low_fields)}",
             )
-        )
-        shipment = await _link_shipment(
-            session,
-            run,
-            ext_res.structured_data.get("vehicle_number"),
-            ext_res.structured_data.get("po_number"),
         )
         await _emit_brief_and_notify(
             session, ai_ops, run, ext_res.doc_type, ext_res.structured_data, [], shipment, True, bus
@@ -314,6 +346,9 @@ async def validate_and_post_run(
 
     po_number = str(payload.get("po_number") or "").strip()
     po = await erp.get_purchase_order(po_number) if po_number else None
+    shipment = await _bind_run_orgs_and_shipment(session, run, payload.get("vehicle_number"), po_number or None)
+    target_orgs = list(dict.fromkeys(run_participant_org_ids(run)))
+
     challan_no = payload.get("challan_number")
     existing_gr = await erp.check_existing_gr(run.run_id, challan_no)
 
@@ -328,7 +363,6 @@ async def validate_and_post_run(
     else:
         issues = await compliance.validate_bundle(payload, po, existing_challan_gr=existing_gr)
 
-    # Refresh validations for this run
     await session.execute(delete(ValidationRow).where(ValidationRow.run_id == run.run_id))
     for issue in issues:
         session.add(
@@ -342,7 +376,6 @@ async def validate_and_post_run(
 
     failed = [i for i in issues if i.result == "FAIL"]
     pending = [i for i in issues if i.result == "PENDING"]
-    shipment = await _link_shipment(session, run, payload.get("vehicle_number"), po_number or None)
 
     if bus:
         await bus.publish(
@@ -351,6 +384,7 @@ async def validate_and_post_run(
                 correlation_id=UUID(run.group_id or run.run_id),
                 run_id=UUID(run.run_id),
                 plant_code=run.plant,
+                target_org_ids=target_orgs,
                 producer="compliance-engine",
                 payload=ValidationCompletedEvent(
                     passed=not failed and not pending,
@@ -394,7 +428,6 @@ async def validate_and_post_run(
         await session.commit()
         return run
 
-    # Validation passed (or supervisor override)
     run.status = "VALIDATED"
     run.current_step = "POSTING"
 
@@ -461,15 +494,17 @@ async def validate_and_post_run(
             if sh_row:
                 sh_row.status = "RECEIVED"
 
-        session.add(
-            NotificationRow(
-                plant_code=run.plant,
-                event_type="GR_POSTED",
-                title=f"Goods Receipt {posting.gr_reference} Posted",
-                body=f"PO {po.po_number} updated automatically.",
-                deep_link=f"/runs/{run.run_id}/audit",
+        for org_id in target_orgs:
+            session.add(
+                NotificationRow(
+                    org_id=org_id,
+                    plant_code=run.plant,
+                    event_type="GR_POSTED",
+                    title=f"Goods Receipt {posting.gr_reference} Posted",
+                    body=f"PO {po.po_number} updated automatically.",
+                    deep_link=f"/runs/{run.run_id}/audit",
+                )
             )
-        )
         await append_audit_event(
             session,
             run.run_id,
@@ -484,6 +519,7 @@ async def validate_and_post_run(
                     correlation_id=UUID(run.group_id or run.run_id),
                     run_id=UUID(run.run_id),
                     plant_code=run.plant,
+                    target_org_ids=target_orgs,
                     producer="erp-connector",
                     payload=GoodsReceiptPostedEvent(
                         gr_reference=posting.gr_reference,

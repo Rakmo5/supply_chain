@@ -110,27 +110,36 @@ class DbFleetTelemetryService:
         )
 
         if entered_geofence:
-            self._session.add(
-                NotificationRow(
-                    plant_code=shipment.plant_code,
-                    event_type="TRUCK_ARRIVING",
-                    title=f"Truck {shipment.vehicle_number} at Gate",
-                    body=f"Vehicle {shipment.vehicle_number} (PO {shipment.po_number or 'N/A'}) entered plant geofence.",
-                    deep_link="/",
+            for target_org in {
+                o for o in (shipment.buyer_org_id, shipment.seller_org_id, shipment.transporter_org_id) if o
+            }:
+                self._session.add(
+                    NotificationRow(
+                        org_id=target_org,
+                        plant_code=shipment.plant_code,
+                        event_type="TRUCK_ARRIVING",
+                        title=f"Truck {shipment.vehicle_number} at Gate",
+                        body=f"Vehicle {shipment.vehicle_number} (PO {shipment.po_number or 'N/A'}) entered plant geofence.",
+                        deep_link="/",
+                    )
                 )
-            )
 
         await self._session.flush()
         return self._to_dto(shipment), entered_geofence
 
-    async def simulate_step(self, step_fraction: float = 0.25) -> list[tuple[ShipmentMapState, bool]]:
-        """Advance all active simulated/in-transit trucks toward their destination plant."""
-        rows = (
-            await self._session.scalars(
-                select(ShipmentRow).where(ShipmentRow.status.in_(["DISPATCHED", "IN_TRANSIT"]))
+    async def simulate_step(
+        self, step_fraction: float = 0.25, org_id: str | None = None
+    ) -> list[tuple[ShipmentMapState, bool, list[str]]]:
+        """Advance active simulated/in-transit trucks visible to org_id (or all if None)."""
+        stmt = select(ShipmentRow).where(ShipmentRow.status.in_(["DISPATCHED", "IN_TRANSIT"]))
+        if org_id:
+            stmt = stmt.where(
+                (ShipmentRow.buyer_org_id == org_id)
+                | (ShipmentRow.seller_org_id == org_id)
+                | (ShipmentRow.transporter_org_id == org_id)
             )
-        ).all()
-        updates: list[tuple[ShipmentMapState, bool]] = []
+        rows = (await self._session.scalars(stmt)).all()
+        updates: list[tuple[ShipmentMapState, bool, list[str]]] = []
         now = datetime.now(timezone.utc)
         for sh in rows:
             if sh.current_lat is None or sh.current_lng is None:
@@ -151,7 +160,8 @@ class DbFleetTelemetryService:
             )
             state, arrived = await self.ingest_ping(ping)
             if state is not None:
-                updates.append((state, arrived))
+                orgs = [o for o in (sh.buyer_org_id, sh.seller_org_id, sh.transporter_org_id) if o]
+                updates.append((state, arrived, orgs))
         return updates
 
     def _to_dto(self, sh: ShipmentRow) -> ShipmentMapState:

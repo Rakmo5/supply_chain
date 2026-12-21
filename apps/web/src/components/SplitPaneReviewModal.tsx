@@ -1,17 +1,19 @@
 import { useEffect, useState } from "react";
 import { CheckCircle2, RotateCw, ShieldCheck, Sparkles, X, ZoomIn, ZoomOut } from "lucide-react";
 import { api } from "../api";
-import type { PurchaseOrderSummary, RunDetail } from "../types";
+import type { Principal, PurchaseOrderSummary, RunDetail } from "../types";
 
 interface Props {
   runId: string;
+  principal: Principal;
   purchaseOrders: PurchaseOrderSummary[];
   onClose: () => void;
   onUpdated: () => void;
 }
 
-export function SplitPaneReviewModal({ runId, purchaseOrders, onClose, onUpdated }: Props) {
+export function SplitPaneReviewModal({ runId, principal, purchaseOrders, onClose, onUpdated }: Props) {
   const [detail, setDetail] = useState<RunDetail | null>(null);
+  const [previewSrc, setPreviewSrc] = useState<string | null>(null);
   const [formState, setFormState] = useState<Record<string, string>>({});
   const [activeField, setActiveField] = useState<string | null>(null);
   const [overrideReason, setOverrideReason] = useState("");
@@ -23,6 +25,7 @@ export function SplitPaneReviewModal({ runId, purchaseOrders, onClose, onUpdated
 
   useEffect(() => {
     let alive = true;
+    let objUrl: string | null = null;
     api.getRunDetail(runId).then((d) => {
       if (!alive) return;
       setDetail(d);
@@ -33,11 +36,16 @@ export function SplitPaneReviewModal({ runId, purchaseOrders, onClose, onUpdated
       }
       setFormState(next);
     });
+    api.fetchPreviewObjectUrl(runId).then((url) => {
+      objUrl = url;
+      if (alive) setPreviewSrc(url);
+    });
     api.verifyAudit(runId).then((res) => {
       if (alive) setAuditInfo({ valid: res.valid, count: res.event_count });
     });
     return () => {
       alive = false;
+      if (objUrl) URL.revokeObjectURL(objUrl);
     };
   }, [runId]);
 
@@ -149,11 +157,15 @@ export function SplitPaneReviewModal({ runId, purchaseOrders, onClose, onUpdated
                 className="relative inline-block transition-transform duration-200"
                 style={{ transform: `scale(${zoom}) rotate(${rotate}deg)`, transformOrigin: "top center" }}
               >
-                <img
-                  src={`/api/v1/runs/${runId}/preview`}
-                  alt="Document preview"
-                  className="max-w-full rounded-lg block"
-                />
+                {previewSrc ? (
+                  <img
+                    src={previewSrc}
+                    alt="Document preview"
+                    className="max-w-full rounded-lg block"
+                  />
+                ) : (
+                  <div className="p-8 text-xs text-[#6E6E73]">Loading preview...</div>
+                )}
                 {activeBox && (
                   <div
                     className="absolute border-2 border-indigo-600 bg-indigo-500/15 rounded pointer-events-none transition-all"
@@ -274,16 +286,20 @@ export function SplitPaneReviewModal({ runId, purchaseOrders, onClose, onUpdated
 
             {/* Primary Actions */}
             <div className="flex flex-col gap-2.5 pt-1">
-              <button
-                onClick={handleSaveAndRevalidate}
-                disabled={busy}
-                className="w-full py-2.5 rounded-2xl bg-[#1D1D1F] text-white text-sm font-medium hover:bg-black/85 transition flex items-center justify-center gap-2 cursor-pointer"
-              >
-                <CheckCircle2 className="w-4 h-4" />
-                {busy ? "Processing..." : "Confirm & Revalidate / Post"}
-              </button>
+              {principal.org_type !== "TRANSPORTER" && (
+                <button
+                  onClick={handleSaveAndRevalidate}
+                  disabled={busy}
+                  className="w-full py-2.5 rounded-2xl bg-[#1D1D1F] text-white text-sm font-medium hover:bg-black/85 transition flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                  {busy ? "Processing..." : "Confirm & Revalidate / Post"}
+                </button>
+              )}
 
-              {detail.status === "EXCEPTION" && (
+              {detail.status === "EXCEPTION" &&
+                principal.org_type === "BUYER" &&
+                (principal.role === "SUPERVISOR" || principal.role === "ADMIN") && (
                 <div className="rounded-2xl bg-white p-3 border border-black/5 flex flex-col sm:flex-row gap-2">
                   <input
                     value={overrideReason}

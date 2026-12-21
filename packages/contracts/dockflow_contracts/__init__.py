@@ -19,6 +19,7 @@ from dockflow_contracts.models import (
     GRPayload,
     POItemDTO,
     PostingResult,
+    Principal,
     PurchaseOrderDTO,
     ShipmentMapState,
     TelemetryPing,

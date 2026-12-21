@@ -22,8 +22,16 @@ def test_full_e2e_intake_auto_post_exception_override_and_fleet(tmp_path: Path, 
     importlib.reload(api_main)
 
     with TestClient(api_main.app) as client:
+        # 0. Authenticate as Buyer (Apex Manufacturing)
+        login_resp = client.post(
+            "/api/v1/auth/login",
+            json={"email": "buyer@apex.local", "password": "dockflow123"},
+        )
+        assert login_resp.status_code == 200
+        headers = {"Authorization": f"Bearer {login_resp.json()['access_token']}"}
+
         # 1. Seeded POs & Shipments available immediately
-        pos = client.get("/api/v1/crm/purchase-orders").json()
+        pos = client.get("/api/v1/crm/purchase-orders", headers=headers).json()
         assert any(p["po_number"] == "4500019283" for p in pos)
 
         # 2. Upload valid Delivery Challan -> Auto-Posts GR to CRM Ledger
@@ -40,6 +48,7 @@ def test_full_e2e_intake_auto_post_exception_override_and_fleet(tmp_path: Path, 
 
         up = client.post(
             "/api/v1/intake/upload",
+            headers=headers,
             data={"plant": "1000", "sync_process": "true"},
             files={"files": ("challan_8821.txt", challan_txt, "text/plain")},
         )
@@ -50,22 +59,24 @@ def test_full_e2e_intake_auto_post_exception_override_and_fleet(tmp_path: Path, 
         # 3. Duplicate upload -> DUPLICATE_LINKED
         dup = client.post(
             "/api/v1/intake/upload",
+            headers=headers,
             data={"plant": "1000", "sync_process": "true"},
             files={"files": ("challan_8821_copy.txt", challan_txt, "text/plain")},
         )
         assert dup.json()["runs"][0]["status"] == "DUPLICATE_LINKED"
 
         # 4. Verify Audit Chain & Document Preview
-        verify = client.get(f"/api/v1/audit/{run_id}/verify").json()
+        verify = client.get(f"/api/v1/audit/{run_id}/verify", headers=headers).json()
         assert verify["valid"] is True
         assert verify["event_count"] >= 3
-        prev = client.get(f"/api/v1/runs/{run_id}/preview")
+        prev = client.get(f"/api/v1/runs/{run_id}/preview", headers=headers)
         assert prev.status_code == 200
 
         # 5. Over-tolerance Challan -> EXCEPTION -> Supervisor Override -> POSTED
         over_txt = challan_txt.replace(b"DC-8821", b"DC-9900").replace(b"200 NOS", b"999 NOS")
         up2 = client.post(
             "/api/v1/intake/upload",
+            headers=headers,
             data={"plant": "1000", "sync_process": "true"},
             files={"files": ("challan_over.txt", over_txt, "text/plain")},
         )
@@ -74,21 +85,22 @@ def test_full_e2e_intake_auto_post_exception_override_and_fleet(tmp_path: Path, 
 
         ov = client.post(
             f"/api/v1/runs/{run2_id}/exceptions/override",
+            headers=headers,
             json={"override_reason": "Plant manager approved emergency extra rods"},
         )
         assert ov.status_code == 200
         assert ov.json()["status"] == "POSTED"
 
         # 6. Fleet GPS Simulator tick + AI Ops natural-language query
-        tick = client.post("/api/v1/fleet/simulator/tick")
+        tick = client.post("/api/v1/fleet/simulator/tick", headers=headers)
         assert tick.status_code == 200
         assert len(tick.json()["updated"]) >= 1
 
-        ai = client.post("/api/v1/ai/ask", json={"question": "Which trucks are active?"})
+        ai = client.post("/api/v1/ai/ask", headers=headers, json={"question": "Which trucks are active?"})
         assert ai.status_code == 200
         assert "MH15CD5678" in ai.json()["answer"]
 
-        fleet = client.get("/api/v1/fleet/shipments").json()
+        fleet = client.get("/api/v1/fleet/shipments", headers=headers).json()
         mh12 = next(s for s in fleet if s["vehicle_number"] == "MH12AB1234")
         assert mh12["status"] == "RECEIVED"
 

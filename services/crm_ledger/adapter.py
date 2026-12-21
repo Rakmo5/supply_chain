@@ -93,9 +93,12 @@ class DbCrmLedgerConnector:
 
         now = datetime.now(timezone.utc)
         gr_number = f"GR-{now:%Y%m%d}-{str(uuid4())[:6].upper()}"
+        po = await self._session.get(PurchaseOrderRow, payload.po_number)
         gr_row = GoodsReceiptRow(
             gr_number=gr_number,
             run_id=str(payload.run_id),
+            buyer_org_id=po.buyer_org_id if po else None,
+            seller_org_id=po.seller_org_id if po else None,
             po_number=payload.po_number,
             plant_code=payload.plant_code,
             challan_number=payload.challan_number,
@@ -131,7 +134,6 @@ class DbCrmLedgerConnector:
             if mat is not None:
                 mat.stock_on_hand = Decimal(str(mat.stock_on_hand)) + req_item.quantity
 
-        po = await self._session.get(PurchaseOrderRow, payload.po_number)
         if po is not None:
             all_received = all(Decimal(str(i.received_qty)) >= Decimal(str(i.ordered_qty)) for i in po_items)
             po.status = "CLOSED" if all_received else "PARTIAL"

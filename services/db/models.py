@@ -33,10 +33,50 @@ class Base(DeclarativeBase):
     pass
 
 
+# ==========================================
+# IDENTITY & MULTI-ORGANIZATION TENANCY
+# ==========================================
+
+class OrganizationRow(Base):
+    __tablename__ = "organizations"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    slug: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    org_type: Mapped[str] = mapped_column(String(24), nullable=False)  # BUYER | SELLER | TRANSPORTER | PLATFORM_ADMIN
+    gstin: Mapped[str | None] = mapped_column(String(15))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
+class UserRow(Base):
+    __tablename__ = "users"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    email: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
+    full_name: Mapped[str] = mapped_column(Text, nullable=False)
+    password_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
+class OrgMembershipRow(Base):
+    __tablename__ = "org_memberships"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), nullable=False)
+    org_id: Mapped[str] = mapped_column(String(36), ForeignKey("organizations.id"), nullable=False)
+    role: Mapped[str] = mapped_column(String(24), default="OPERATOR", nullable=False)
+
+
+# ==========================================
+# CRM & LOGISTICS ENTITIES (ORG-SCOPED)
+# ==========================================
+
 class PlantRow(Base):
     __tablename__ = "plants"
 
     plant_code: Mapped[str] = mapped_column(String(10), primary_key=True)
+    org_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("organizations.id"))
     name: Mapped[str] = mapped_column(Text, nullable=False)
     gstin: Mapped[str | None] = mapped_column(String(15))
     lat: Mapped[float] = mapped_column(Float, nullable=False)
@@ -48,6 +88,7 @@ class VendorRow(Base):
     __tablename__ = "vendors"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    seller_org_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("organizations.id"))
     vendor_code: Mapped[str] = mapped_column(String(32), unique=True, nullable=False)
     name: Mapped[str] = mapped_column(Text, nullable=False)
     gstin: Mapped[str | None] = mapped_column(String(15), unique=True)
@@ -75,6 +116,8 @@ class PurchaseOrderRow(Base):
     __tablename__ = "purchase_orders"
 
     po_number: Mapped[str] = mapped_column(String(20), primary_key=True)
+    buyer_org_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("organizations.id"))
+    seller_org_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("organizations.id"))
     vendor_id: Mapped[str] = mapped_column(String(36), ForeignKey("vendors.id"), nullable=False)
     plant_code: Mapped[str] = mapped_column(String(10), ForeignKey("plants.plant_code"), nullable=False)
     status: Mapped[str] = mapped_column(String(24), default="RELEASED", nullable=False)
@@ -113,6 +156,10 @@ class RunRow(Base):
     run_id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     group_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("run_groups.group_id"))
     parent_run_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("runs.run_id"))
+    buyer_org_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("organizations.id"))
+    seller_org_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("organizations.id"))
+    transporter_org_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("organizations.id"))
+    created_by_org_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("organizations.id"))
     plant: Mapped[str | None] = mapped_column(String(10))
     status: Mapped[str] = mapped_column(String(32), default="RECEIVED", nullable=False)
     current_step: Mapped[str] = mapped_column(String(64), default="INTAKE", nullable=False)
@@ -198,6 +245,8 @@ class GoodsReceiptRow(Base):
 
     gr_number: Mapped[str] = mapped_column(String(32), primary_key=True)
     run_id: Mapped[str] = mapped_column(String(36), ForeignKey("runs.run_id"), unique=True, nullable=False)
+    buyer_org_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("organizations.id"))
+    seller_org_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("organizations.id"))
     po_number: Mapped[str] = mapped_column(String(20), ForeignKey("purchase_orders.po_number"), nullable=False)
     plant_code: Mapped[str] = mapped_column(String(10), ForeignKey("plants.plant_code"), nullable=False)
     challan_number: Mapped[str | None] = mapped_column(String(64))
@@ -238,6 +287,9 @@ class ShipmentRow(Base):
 
     shipment_id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     group_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("run_groups.group_id"))
+    buyer_org_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("organizations.id"))
+    seller_org_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("organizations.id"))
+    transporter_org_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("organizations.id"))
     po_number: Mapped[str | None] = mapped_column(String(20), ForeignKey("purchase_orders.po_number"))
     vendor_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("vendors.id"))
     plant_code: Mapped[str | None] = mapped_column(String(10), ForeignKey("plants.plant_code"))
@@ -287,6 +339,7 @@ class NotificationRow(Base):
     __tablename__ = "notifications"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    org_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("organizations.id"))
     plant_code: Mapped[str | None] = mapped_column(String(10))
     event_type: Mapped[str] = mapped_column(String(64), nullable=False)
     title: Mapped[str] = mapped_column(Text, nullable=False)

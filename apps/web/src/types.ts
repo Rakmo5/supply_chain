@@ -1,3 +1,23 @@
+export type OrgType = "BUYER" | "SELLER" | "TRANSPORTER" | "PLATFORM_ADMIN";
+export type UserRole = "ADMIN" | "SUPERVISOR" | "OPERATOR" | "DRIVER" | "AUDITOR";
+
+export interface Principal {
+  user_id: string;
+  email: string;
+  full_name: string;
+  org_id: string;
+  org_name: string;
+  org_type: OrgType;
+  role: UserRole;
+}
+
+export interface DemoAccount {
+  email: string;
+  org_name: string;
+  org_type: OrgType;
+  role: UserRole;
+}
+
 export type RunStatus =
   | "RECEIVED"
   | "DUPLICATE_LINKED"

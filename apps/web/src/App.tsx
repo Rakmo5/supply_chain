@@ -7,12 +7,14 @@ import {
   ClipboardList,
   Clock,
   FileText,
+  LogOut,
   MapPin,
   PackageCheck,
   Sparkles,
   Truck,
 } from "lucide-react";
-import { api } from "./api";
+import { api, clearStoredSession, getStoredSession } from "./api";
+import { AuthScreen } from "./components/AuthScreen";
 import { LiveFleetMap } from "./components/LiveFleetMap";
 import { SplitPaneReviewModal } from "./components/SplitPaneReviewModal";
 import { UploadSheet } from "./components/UploadSheet";
@@ -20,6 +22,7 @@ import type {
   GoodsReceiptSummary,
   KpiMetrics,
   NotificationItem,
+  Principal,
   PurchaseOrderSummary,
   RunSummary,
   ShipmentMapState,
@@ -28,6 +31,7 @@ import type {
 type Tab = "now" | "queue" | "map" | "crm";
 
 export function App() {
+  const [session, setSession] = useState<{ token: string; principal: Principal } | null>(() => getStoredSession());
   const [tab, setTab] = useState<Tab>("now");
   const [kpis, setKpis] = useState<KpiMetrics | null>(null);
   const [runs, setRuns] = useState<RunSummary[]>([]);
@@ -42,27 +46,35 @@ export function App() {
   const [showUpload, setShowUpload] = useState(false);
   const [simulating, setSimulating] = useState(false);
 
+  const principal = session?.principal ?? null;
+
   const refreshAll = useCallback(async () => {
-    const [k, r, s, p, g, n] = await Promise.all([
+    if (!session) return;
+    const isTransporter = session.principal.org_type === "TRANSPORTER";
+    const [k, r, s, n, p, g] = await Promise.all([
       api.getKpis(),
       api.listRuns(),
       api.listShipments(),
-      api.listPurchaseOrders(),
-      api.listGoodsReceipts(),
       api.listNotifications(),
+      isTransporter ? Promise.resolve([]) : api.listPurchaseOrders(),
+      isTransporter ? Promise.resolve([]) : api.listGoodsReceipts(),
     ]);
     setKpis(k);
     setRuns(r.items);
     setShipments(s);
+    setNotifications(n);
     setPos(p);
     setGrs(g);
-    setNotifications(n);
-  }, []);
+  }, [session]);
 
   useEffect(() => {
-    refreshAll();
+    if (!session) return;
+    refreshAll().catch(() => {
+      clearStoredSession();
+      setSession(null);
+    });
     const proto = window.location.protocol === "https:" ? "wss" : "ws";
-    const ws = new WebSocket(`${proto}://${window.location.host}/ws/events`);
+    const ws = new WebSocket(`${proto}://${window.location.host}/ws/events?token=${encodeURIComponent(session.token)}`);
     ws.onmessage = (ev) => {
       try {
         const msg = JSON.parse(ev.data) as { event_type?: string; payload?: { headline?: string; filename?: string } };
@@ -79,13 +91,29 @@ export function App() {
       }
     };
     return () => ws.close();
-  }, [refreshAll]);
+  }, [session, refreshAll]);
 
   useEffect(() => {
     if (!toast) return;
     const t = setTimeout(() => setToast(null), 5000);
     return () => clearTimeout(t);
   }, [toast]);
+
+  if (!session || !principal) {
+    return (
+      <AuthScreen
+        onAuthenticated={(token, p) => {
+          setSession({ token, principal: p });
+          setTab("now");
+        }}
+      />
+    );
+  }
+
+  const handleLogout = () => {
+    clearStoredSession();
+    setSession(null);
+  };
 
   const handleAskAi = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -105,10 +133,22 @@ export function App() {
   };
 
   const attentionRuns = runs.filter((r) => ["IN_REVIEW", "EXCEPTION", "VALIDATION_PENDING"].includes(r.status));
+  const navTabs: Array<[Tab, string]> =
+    principal.org_type === "TRANSPORTER"
+      ? [
+          ["now", "My Trips"],
+          ["map", "Live Map"],
+          ["queue", `Uploads (${runs.length})`],
+        ]
+      : [
+          ["now", "Overview"],
+          ["queue", `Attention (${attentionRuns.length})`],
+          ["map", "Fleet Map"],
+          ["crm", principal.org_type === "SELLER" ? "My Orders" : "CRM Ledger"],
+        ];
 
   return (
     <div className="min-h-screen pb-24 sm:pb-10">
-      {/* Live Toast */}
       {toast && (
         <div className="fixed top-4 right-4 z-50 max-w-sm rounded-full bg-[#1D1D1F] text-white px-4 py-2.5 text-xs font-medium shadow-xl flex items-center gap-2">
           <Bell className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
@@ -118,27 +158,26 @@ export function App() {
 
       {/* Apple-Minimalist Sticky Top Bar */}
       <header className="sticky top-0 z-30 bg-[#F5F5F7]/80 backdrop-blur-xl border-b border-black/5">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <div className="h-9 w-9 rounded-2xl bg-[#1D1D1F] text-white flex items-center justify-center font-semibold text-sm">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="h-9 w-9 rounded-2xl bg-[#1D1D1F] text-white flex items-center justify-center font-semibold text-sm shrink-0">
               DF
             </div>
-            <div>
-              <h1 className="text-sm sm:text-base font-semibold tracking-tight">DockFlow</h1>
-              <p className="text-[11px] text-[#6E6E73] hidden sm:block">Supply Chain CRM · AI Receiving</p>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <h1 className="text-sm sm:text-base font-semibold tracking-tight truncate">{principal.org_name}</h1>
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-50 text-indigo-700 shrink-0">
+                  {principal.org_type}
+                </span>
+              </div>
+              <p className="text-[11px] text-[#6E6E73] truncate hidden sm:block">
+                {principal.full_name} · {principal.role}
+              </p>
             </div>
           </div>
 
-          {/* Desktop Navigation Pills */}
           <nav className="hidden md:flex items-center gap-1 bg-black/5 p-1 rounded-full">
-            {(
-              [
-                ["now", "Overview"],
-                ["queue", `Attention (${attentionRuns.length})`],
-                ["map", "Fleet Map"],
-                ["crm", "CRM Ledger"],
-              ] as const
-            ).map(([key, label]) => (
+            {navTabs.map(([key, label]) => (
               <button
                 key={key}
                 onClick={() => setTab(key)}
@@ -151,13 +190,24 @@ export function App() {
             ))}
           </nav>
 
-          <button
-            onClick={() => setShowUpload(true)}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-[#1D1D1F] text-white text-xs font-medium hover:bg-black/85 transition cursor-pointer"
-          >
-            <Camera className="w-3.5 h-3.5" />
-            <span>Scan / Upload</span>
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              onClick={() => setShowUpload(true)}
+              className="inline-flex items-center gap-2 px-3.5 sm:px-4 py-2 rounded-full bg-[#1D1D1F] text-white text-xs font-medium hover:bg-black/85 transition cursor-pointer"
+            >
+              <Camera className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">
+                {principal.org_type === "TRANSPORTER" ? "Upload LR" : "Scan / Upload"}
+              </span>
+            </button>
+            <button
+              onClick={handleLogout}
+              title="Sign Out"
+              className="h-9 w-9 rounded-full bg-black/5 hover:bg-black/10 flex items-center justify-center cursor-pointer"
+            >
+              <LogOut className="w-4 h-4 text-[#1D1D1F]" />
+            </button>
+          </div>
         </div>
       </header>
 
@@ -185,7 +235,6 @@ export function App() {
           </div>
         )}
 
-        {/* KPI Strip */}
         {tab === "now" && (
           <>
             <section className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
@@ -201,7 +250,7 @@ export function App() {
               />
               <KpiCard
                 icon={<Truck className="w-4 h-4 text-sky-600" />}
-                label="Active Trucks"
+                label="Assigned Trucks"
                 value={kpis ? String(kpis.active_trucks) : "—"}
               />
               <KpiCard
@@ -219,8 +268,10 @@ export function App() {
               <div className="lg:col-span-5 glass-card rounded-3xl p-5 flex flex-col">
                 <div className="flex items-center justify-between mb-4">
                   <div>
-                    <h2 className="text-sm font-semibold text-[#1D1D1F]">Recent Consignments</h2>
-                    <p className="text-xs text-[#6E6E73]">Tap any item to inspect scan & AI summary</p>
+                    <h2 className="text-sm font-semibold text-[#1D1D1F]">
+                      {principal.org_type === "TRANSPORTER" ? "My LR & Dispatch Docs" : "Recent Consignments"}
+                    </h2>
+                    <p className="text-xs text-[#6E6E73]">Scoped strictly to {principal.org_name}</p>
                   </div>
                   <span className="text-xs text-[#6E6E73] tabular-nums">{runs.length} total</span>
                 </div>
@@ -228,7 +279,7 @@ export function App() {
                 <div className="space-y-2.5 flex-1 overflow-y-auto max-h-[420px]">
                   {runs.length === 0 ? (
                     <div className="rounded-2xl bg-[#F5F5F7] p-6 text-center text-xs text-[#6E6E73]">
-                      No bills processed yet. Tap <strong>Scan / Upload</strong> to test a Delivery Challan or E-Way Bill.
+                      No documents yet for {principal.org_name}. Tap <strong>Scan / Upload</strong> to submit one.
                     </div>
                   ) : (
                     runs.map((r) => <RunCard key={r.run_id} run={r} onSelect={() => setSelectedRunId(r.run_id)} />)
@@ -259,7 +310,7 @@ export function App() {
 
         {tab === "queue" && (
           <section className="glass-card rounded-3xl p-5 space-y-3">
-            <h2 className="text-base font-semibold">Review & Exception Queue</h2>
+            <h2 className="text-base font-semibold">Consignments & Review Queue</h2>
             {runs.length === 0 ? (
               <p className="text-sm text-[#6E6E73]">All clear—no items in queue.</p>
             ) : (
@@ -276,10 +327,12 @@ export function App() {
           <LiveFleetMap shipments={shipments} onSimulateTick={handleSimulateTick} simulating={simulating} />
         )}
 
-        {tab === "crm" && (
+        {tab === "crm" && principal.org_type !== "TRANSPORTER" && (
           <section className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <div className="glass-card rounded-3xl p-5 space-y-3">
-              <h2 className="text-sm font-semibold">Purchase Orders (CRM Ledger)</h2>
+              <h2 className="text-sm font-semibold">
+                {principal.org_type === "SELLER" ? "Purchase Orders Assigned to Us" : "Purchase Orders (CRM Ledger)"}
+              </h2>
               {pos.map((po) => (
                 <div key={po.po_number} className="rounded-2xl bg-white p-4 border border-black/5 space-y-1.5">
                   <div className="flex items-center justify-between">
@@ -332,7 +385,7 @@ export function App() {
             ["now", "Now", Sparkles],
             ["queue", "Queue", ClipboardList],
             ["map", "Map", MapPin],
-            ["crm", "CRM", FileText],
+            ...(principal.org_type === "TRANSPORTER" ? [] : ([["crm", "CRM", FileText]] as const)),
           ] as const
         ).map(([key, label, Icon]) => (
           <button
@@ -351,6 +404,7 @@ export function App() {
       {selectedRunId && (
         <SplitPaneReviewModal
           runId={selectedRunId}
+          principal={principal}
           purchaseOrders={pos}
           onClose={() => setSelectedRunId(null)}
           onUpdated={refreshAll}

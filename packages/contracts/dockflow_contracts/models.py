@@ -156,3 +156,16 @@ class ShipmentMapState(BaseModel):
     eta_minutes: int | None = None
     distance_km: float | None = None
     route_geojson: dict[str, Any] | None = None
+
+
+class Principal(BaseModel):
+    """Authenticated user + active organization context."""
+
+    user_id: str
+    email: str
+    full_name: str
+    org_id: str
+    org_name: str
+    org_type: Literal["BUYER", "SELLER", "TRANSPORTER", "PLATFORM_ADMIN"]
+    role: Literal["ADMIN", "SUPERVISOR", "OPERATOR", "DRIVER", "AUDITOR"]
+

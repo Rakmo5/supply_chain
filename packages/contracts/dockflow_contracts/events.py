@@ -35,6 +35,7 @@ class EventEnvelope(BaseModel, Generic[T]):
     correlation_id: UUID
     run_id: UUID | None = None
     plant_code: str | None = None
+    target_org_ids: list[str] = Field(default_factory=list)
     producer: str
     payload: T
 
