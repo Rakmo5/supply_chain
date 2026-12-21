@@ -7,6 +7,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from dockflow_contracts.models import BoundingBox
+
 
 class LegalCaseDocPayload(BaseModel):
     doc_category: str  # FIR | COURT_ORDER | JUDGMENT | CONTRACT | AFFIDAVIT
@@ -38,6 +40,31 @@ class NyayaLegalPack:
 
     def get_schema(self, doc_type: str) -> type[BaseModel]:
         return LegalCaseDocPayload
+
+    def extract_deterministic(
+        self, doc_type: str, raw_text: str, qr_payloads: list[dict[str, Any]]
+    ) -> tuple[dict[str, Any], dict[str, float], dict[str, BoundingBox]]:
+        """Extract citations, FIR/case numbers, court, and summary for NyaAi."""
+        lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+        data: dict[str, Any] = {"doc_category": doc_type, "summary_text": " ".join(lines[:4])[:400]}
+        conf: dict[str, float] = {"doc_category": 0.90}
+        bboxes: dict[str, BoundingBox] = {}
+
+        if m := re.search(r"(?:FIR\s*No|Case\s*No|Writ\s*Petition\s*No)[:.\s#-]*([A-Z0-9/-]{3,32})", raw_text, re.I):
+            data["case_or_fir_number"] = m.group(1).strip()
+            conf["case_or_fir_number"] = 0.92
+            bboxes["case_or_fir_number"] = BoundingBox(page=1, x1=0.05, y1=0.05, x2=0.95, y2=0.2)
+
+        if m := re.search(r"(?:IN THE [A-Z ]+COURT[^\n]*|Police Station[:\s]+[^\n]+)", raw_text, re.I):
+            data["court_or_station"] = m.group(0).strip()
+            conf["court_or_station"] = 0.89
+
+        sections = re.findall(r"(?:Section|Sec\.?|u/s)\s*\d+[A-Z]?(?:\s*(?:IPC|BNS|CrPC|BNSS|CPC))?", raw_text, re.I)
+        if sections:
+            data["sections_cited"] = sorted(set(s.strip() for s in sections))
+            conf["sections_cited"] = 0.91
+
+        return data, conf, bboxes
 
     def normalize(self, doc_type: str, data: dict[str, Any]) -> dict[str, Any]:
         normalized = dict(data)

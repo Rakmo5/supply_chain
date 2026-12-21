@@ -45,6 +45,8 @@ class ExtractionResult(BaseModel):
     structured_data: dict[str, Any]
     field_confidences: dict[str, float] = Field(default_factory=dict)
     bounding_boxes: dict[str, BoundingBox] = Field(default_factory=dict)
+    page_range: str | None = None
+    warnings: list[str] = Field(default_factory=list)
     processing_ms: int = 0
 
 

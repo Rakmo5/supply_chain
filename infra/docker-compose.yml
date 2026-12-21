@@ -1,0 +1,71 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: dockflow
+      POSTGRES_PASSWORD: dockflow
+      POSTGRES_DB: dockflow
+    ports: ["5432:5432"]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ../migrations/001_init_schema.sql:/docker-entrypoint-initdb.d/001_init_schema.sql:ro
+
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports: ["9000:9000", "9001:9001"]
+    volumes:
+      - miniodata:/data
+
+  doclens-ocr:
+    build:
+      context: ..
+      dockerfile: packages/doclens-ocr/Dockerfile
+    ports: ["8090:8090"]
+    env_file: ../.env.example
+
+  mock-sap:
+    build:
+      context: ..
+      dockerfile: services/api/Dockerfile
+    command: uvicorn services.mocks.mock_sap:app --host 0.0.0.0 --port 8080
+    ports: ["8080:8080"]
+
+  mock-gsp:
+    build:
+      context: ..
+      dockerfile: services/api/Dockerfile
+    command: uvicorn services.mocks.mock_gsp:app --host 0.0.0.0 --port 8081
+    ports: ["8081:8081"]
+
+  api:
+    build:
+      context: ..
+      dockerfile: services/api/Dockerfile
+    depends_on: [postgres, redis, minio, doclens-ocr]
+    environment:
+      DATABASE_URL: postgresql+asyncpg://dockflow:dockflow@postgres:5432/dockflow
+      DOCLENS_MODE: http
+      DOCLENS_BASE_URL: http://doclens-ocr:8090
+      GSP_PROVIDER: http
+      GSP_BASE_URL: http://mock-gsp:8081
+      SAP_ODATA_BASE_URL: http://mock-sap:8080
+    ports: ["8000:8000"]
+
+  web:
+    build:
+      context: ../apps/web
+      dockerfile: Dockerfile
+    depends_on: [api]
+    ports: ["5173:80"]
+
+volumes:
+  pgdata:
+  miniodata:
